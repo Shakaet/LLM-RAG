@@ -1,0 +1,128 @@
+import dns from "dns";
+import mongoose from "mongoose";
+import { BuyerModel } from "../app/user/buyer/buyer.model";
+
+const MONGO_URI =
+  "mongodb+srv://barirwaz_db_user:Z3Vtxz0cE621n31U@mrashed21.qhk5mtv.mongodb.net/srp-sweaters-new?appName=mrashed21";
+
+const GEMINI_API_KEY =
+  process.env.GEMINI_API_KEY ||
+  "AQ.Ab8RN6IYnRr6KB3WcTqwHka8Yuv829r7djvG7SgEYLX-fYrqKQ";
+
+const EMBEDDING_MODEL = "gemini-embedding-001";
+
+const buildSearchableText = (buyer: any): string => {
+  const primaryContact = Array.isArray(buyer?.contacts)
+    ? buyer.contacts.find((c: any) => c.is_primary) || buyer.contacts[0]
+    : null;
+  const primaryAddress = Array.isArray(buyer?.addresses)
+    ? buyer.addresses[0]
+    : null;
+
+  return [
+    `Company: ${buyer?.buyer_company_name || "N/A"}`,
+    `Code: ${buyer?.buyer_code || "N/A"}`,
+    `Type: ${buyer?.buyer_type || "N/A"}`,
+    `Status: ${buyer?.buyer_status || "N/A"}`,
+    `Email: ${buyer?.buyer_company_email || "N/A"}`,
+    `Phone: ${buyer?.buyer_company_phone || buyer?.buyer_contact_phone || "N/A"}`,
+    primaryContact
+      ? `Contact Person: ${primaryContact.contact_person} (${primaryContact.phone || primaryContact.email || ""})`
+      : null,
+    primaryAddress
+      ? `Address: ${[primaryAddress.address_line, primaryAddress.city, primaryAddress.country].filter(Boolean).join(", ")}`
+      : null,
+    buyer?.notes ? `Notes: ${buyer.notes}` : null,
+  ]
+    .filter(Boolean)
+    .join(" | ");
+};
+
+const getEmbedding = async (text: string): Promise<number[]> => {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${EMBEDDING_MODEL}:embedContent?key=${GEMINI_API_KEY}`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: `models/${EMBEDDING_MODEL}`,
+      content: { parts: [{ text }] },
+      outputDimensionality: 768,
+    }),
+  });
+
+  const data: any = await response.json();
+  if (!response.ok || !data?.embedding?.values) {
+    throw new Error(
+      `Gemini Embedding Error (${response.status}): ${JSON.stringify(data)}`,
+    );
+  }
+  return data.embedding.values;
+};
+
+async function run() {
+  try {
+    dns.setServers(["8.8.8.8", "1.1.1.1"]);
+  } catch {
+    // ignore
+  }
+
+  await mongoose.connect(MONGO_URI);
+  console.log("Connected to MongoDB test DB (srp-sweaters-new)");
+
+  const collection = BuyerModel.collection;
+
+  // 1. Try creating vector_index if it doesn't already exist
+  try {
+    const existingIndexes = await collection.listSearchIndexes("vector_index").toArray();
+    if (existingIndexes.length === 0) {
+      await collection.createSearchIndex({
+        name: "vector_index",
+        type: "vectorSearch",
+        definition: {
+          fields: [
+            {
+              type: "vector",
+              path: "embedding",
+              numDimensions: 768,
+              similarity: "cosine",
+            },
+          ],
+        },
+      });
+      console.log("Created Atlas vector_index on buyers.embedding (768, cosine)");
+    } else {
+      console.log("vector_index already exists on buyers collection");
+    }
+  } catch (err: any) {
+    console.warn("Could not auto-create vector_index:", err?.message || err);
+  }
+
+  // 2. Add searchableText + embedding to each buyer using $set (non-destructive)
+  const buyers = await collection
+    .find({}, { projection: { buyer_password_hash: 0 } })
+    .toArray();
+  console.log(`Found ${buyers.length} buyer documents`);
+
+  let updated = 0;
+  for (const buyer of buyers) {
+    const searchableText = buildSearchableText(buyer);
+    const embedding = await getEmbedding(searchableText);
+    await collection.updateOne(
+      { _id: buyer._id },
+      { $set: { searchableText, embedding } },
+    );
+    updated++;
+    console.log(
+      `[${updated}/${buyers.length}] Updated ${buyer.buyer_company_name || buyer._id} (dims: ${embedding.length})`,
+    );
+  }
+
+  console.log(`Done. Updated ${updated} buyer documents.`);
+  await mongoose.disconnect();
+}
+
+run().catch(async (err) => {
+  console.error("Sync failed:", err);
+  await mongoose.disconnect().catch(() => {});
+  process.exit(1);
+});
