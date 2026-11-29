@@ -1,0 +1,231 @@
+import ApiError from "../../errors/api-error";
+import { BuyerModel } from "../user/buyer/buyer.model";
+
+// Paste your Gemini API key here or set GEMINI_API_KEY in .env
+const GEMINI_API_KEY =
+  process.env.GEMINI_API_KEY || "AQ.Ab8RN6IYnRr6KB3WcTqwHka8Yuv829r7djvG7SgEYLX-fYrqKQ";
+
+const EMBEDDING_MODEL = "gemini-embedding-001";
+const CHAT_MODELS = [
+  "gemini-3.1-flash-lite",
+  "gemini-3.5-flash",
+  "gemini-3.8-flash",
+];
+
+const assertGeminiKey = () => {
+  if (!GEMINI_API_KEY || GEMINI_API_KEY === "YOUR_GEMINI_API_KEY_HERE") {
+    throw new ApiError(
+      400,
+      "GEMINI_API_KEY is not configured. Set it in ai-chat.service.ts or .env.",
+    );
+  }
+};
+
+const getQueryEmbedding = async (text: string): Promise<number[]> => {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${EMBEDDING_MODEL}:embedContent?key=${GEMINI_API_KEY}`;
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: `models/${EMBEDDING_MODEL}`,
+      content: { parts: [{ text }] },
+      outputDimensionality: 768,
+    }),
+  });
+
+  const data: any = await response.json();
+  if (!response.ok || !data?.embedding?.values) {
+    throw new ApiError(
+      502,
+      data?.error?.message || "Failed to generate query embedding from Gemini",
+    );
+  }
+
+  return data.embedding.values;
+};
+
+const generateAnswer = async (
+  userQuestion: string,
+  contextText: string,
+): Promise<string> => {
+  const prompt = `তুমি একজন সহায়ক কাস্টমার ও ইআরপি অ্যাসিস্ট্যান্ট। নিচের ডেটাবেজ তথ্য (Buyers Context) বিশ্লেষণ করে ইউজারের প্রশ্নের সঠিক উত্তর দাও।
+যদি ডেটাবেজে উত্তর না থাকে, তবে আন্দাজে কিছু না বলে বিনয়ের সাথে জানাও যে এই তথ্যটি বর্তমানে আমাদের ডেটাবেজে নেই।
+
+Database Context (Buyers):
+${contextText}
+
+User Question:
+${userQuestion}`;
+
+  let lastErrorMessage = "Failed to generate answer from Gemini";
+
+  for (const model of CHAT_MODELS) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
+
+    try {
+      const generationConfig: Record<string, any> = {
+        temperature: 0.2,
+        maxOutputTokens: 512,
+      };
+      if (!model.includes("lite")) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
+
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig,
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+
+      const data: any = await response.json();
+      if (response.ok) {
+        return (
+          data?.candidates?.[0]?.content?.parts?.[0]?.text ||
+          "দুঃখিত, উত্তর তৈরি করা সম্ভব হয়নি।"
+        );
+      }
+
+      lastErrorMessage = data?.error?.message || lastErrorMessage;
+      // Retry with next fallback model on transient overload or deprecated model errors
+      if (![404, 429, 500, 503].includes(response.status)) {
+        throw new ApiError(502, lastErrorMessage);
+      }
+    } catch (err: any) {
+      if (err instanceof ApiError) throw err;
+      lastErrorMessage = err?.message || lastErrorMessage;
+    }
+  }
+
+  throw new ApiError(502, lastErrorMessage);
+};
+
+const formatBuyerContext = (buyer: any): string => {
+  if (buyer?.searchableText) return String(buyer.searchableText);
+
+  const primaryContact = Array.isArray(buyer?.contacts)
+    ? buyer.contacts.find((c: any) => c.is_primary) || buyer.contacts[0]
+    : null;
+  const primaryAddress = Array.isArray(buyer?.addresses)
+    ? buyer.addresses[0]
+    : null;
+
+  return [
+    `Company: ${buyer?.buyer_company_name || "N/A"}`,
+    `Code: ${buyer?.buyer_code || "N/A"}`,
+    `Type: ${buyer?.buyer_type || "N/A"}`,
+    `Status: ${buyer?.buyer_status || "N/A"}`,
+    `Email: ${buyer?.buyer_company_email || "N/A"}`,
+    `Phone: ${buyer?.buyer_company_phone || buyer?.buyer_contact_phone || "N/A"}`,
+    primaryContact
+      ? `Contact Person: ${primaryContact.contact_person} (${primaryContact.phone || primaryContact.email || ""})`
+      : null,
+    primaryAddress
+      ? `Address: ${[primaryAddress.address_line, primaryAddress.city, primaryAddress.country].filter(Boolean).join(", ")}`
+      : null,
+    buyer?.notes ? `Notes: ${buyer.notes}` : null,
+  ]
+    .filter(Boolean)
+    .join(" | ");
+};
+
+const chatWithBuyers = async (message: string) => {
+  assertGeminiKey();
+
+  let results: any[] = [];
+  let searchMode: "vector_search" | "keyword_fallback" = "vector_search";
+
+  // 1. Try MongoDB Atlas Vector Search on the existing `buyers` collection (read-only)
+  try {
+    const queryVector = await getQueryEmbedding(message);
+    results = await BuyerModel.collection
+      .aggregate([
+        {
+          $vectorSearch: {
+            index: "vector_index",
+            path: "embedding",
+            queryVector,
+            numCandidates: 20,
+            limit: 5,
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            searchableText: 1,
+            buyer_company_name: 1,
+            buyer_code: 1,
+            buyer_type: 1,
+            buyer_status: 1,
+            buyer_company_email: 1,
+            buyer_company_phone: 1,
+            buyer_contact_phone: 1,
+            contacts: 1,
+            addresses: 1,
+          },
+        },
+      ])
+      .toArray();
+  } catch {
+    results = [];
+  }
+
+  // 2. Read-only fallback if vector_index or embeddings are not set up on `buyers` yet
+  if (results.length === 0) {
+    searchMode = "keyword_fallback";
+    const words = message
+      .trim()
+      .split(/\s+/)
+      .filter((w) => w.length >= 2)
+      .slice(0, 5);
+
+    const orFilter =
+      words.length > 0
+        ? {
+            $or: words.flatMap((w) => [
+              { buyer_company_name: { $regex: w, $options: "i" } },
+              { buyer_code: { $regex: w, $options: "i" } },
+              { buyer_company_email: { $regex: w, $options: "i" } },
+              { buyer_contact_phone: { $regex: w, $options: "i" } },
+              { buyer_type: { $regex: w, $options: "i" } },
+              { buyer_status: { $regex: w, $options: "i" } },
+            ]),
+          }
+        : {};
+
+    results = await BuyerModel.find(orFilter)
+      .select("-buyer_password_hash")
+      .limit(10)
+      .lean();
+
+    if (results.length === 0 && words.length > 0) {
+      results = await BuyerModel.find({})
+        .select("-buyer_password_hash")
+        .limit(10)
+        .lean();
+    }
+  }
+
+  const contextText = results.length
+    ? results
+        .map((item, idx) => `[Buyer ${idx + 1}]:\n${formatBuyerContext(item)}`)
+        .join("\n\n")
+    : "No matching buyer records found in database.";
+
+  const reply = await generateAnswer(message, contextText);
+
+  return {
+    reply,
+    sourcesCount: results.length,
+    searchMode,
+  };
+};
+
+export const AiChatService = {
+  chatWithBuyers,
+};
+
